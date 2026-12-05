@@ -20,6 +20,8 @@
 #include <fb303/Timeseries.h>
 #include <folly/Synchronized.h>
 #include <chrono>
+#include <memory>
+#include <optional>
 
 namespace facebook::fb303 {
 
@@ -30,6 +32,24 @@ using ExportedStat = MultiLevelTimeSeries<CounterType>;
 class TimeseriesExporter {
  public:
   using StatPtr = std::shared_ptr<folly::Synchronized<ExportedStat>>;
+
+  struct Export {
+    std::shared_ptr<const folly::Synchronized<ExportedStat>> stat;
+    ExportType type;
+    int level;
+    bool updateOnRead;
+
+    CounterType operator()() const;
+  };
+
+  /**
+   * Identify the timeseries behind the registered callback without invoking
+   * it. Returns nullopt for other callbacks, missing keys, or without RTTI.
+   * The returned stat stays alive even if the registration changes later.
+   */
+  static std::optional<Export> getExport(
+      const DynamicCounters& counters,
+      folly::StringPiece counterName);
 
   /**
    * Register the counter callback with the DynamicCounters object.

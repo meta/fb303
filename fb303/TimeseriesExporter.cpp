@@ -18,6 +18,7 @@
 
 #include <fb303/DynamicCounters.h>
 #include <fb303/LegacyClock.h>
+#include <folly/Portability.h>
 #include <folly/small_vector.h>
 #include <glog/logging.h>
 
@@ -94,6 +95,28 @@ CounterType TimeseriesExporter::getStatValue(
   LOG(FATAL) << "invalid stat export type: " << type;
 }
 
+CounterType TimeseriesExporter::Export::operator()() const {
+  return getStatValue(*stat->contextualRLock(), type, level, updateOnRead);
+}
+
+/* static */
+std::optional<TimeseriesExporter::Export> TimeseriesExporter::getExport(
+    const DynamicCounters& counters,
+    StringPiece counterName) {
+#if FOLLY_HAS_RTTI
+  if (auto entry = counters.getCallback(counterName)) {
+    auto callback = entry->callback_.rlock();
+    if (auto* target = callback->target<Export>()) {
+      return *target;
+    }
+  }
+#else
+  (void)counters;
+  (void)counterName;
+#endif
+  return std::nullopt;
+}
+
 /* static */
 void TimeseriesExporter::exportStat(
     const StatPtr& stat,
@@ -127,10 +150,7 @@ void TimeseriesExporter::exportStat(
     // hasn't already been registered.
     counters->registerCallback(
         counterName.data(),
-        [=] {
-          return getStatValue(
-              *stat->contextualRLock(), type, lev, updateOnRead);
-        },
+        Export{stat, type, static_cast<int>(lev), updateOnRead},
         /* overwrite */ false);
   }
 }

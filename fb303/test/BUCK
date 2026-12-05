@@ -502,6 +502,9 @@ cpp_unittest(
     network_access = network_access_utils.none(),
     deps = [
         "fbsource//third-party/googletest:gtest",
+        "fbsource//xplat/folly:portability",
+        "fbsource//xplat/folly:synchronized",
+        "//fb303:dynamic_counters",
         "//fb303:export_type",
         "//fb303:timeseries",
         "//fb303:timeseries_exporter",

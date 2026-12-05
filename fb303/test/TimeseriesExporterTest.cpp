@@ -19,12 +19,16 @@
 #include <stddef.h>
 #include <chrono>
 #include <compare>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <fb303/DynamicCounters.h>
 #include <fb303/ExportType.h>
 #include <fb303/Timeseries.h>
+#include <folly/Portability.h>
+#include <folly/Synchronized.h>
 #include <gtest/gtest.h>
 
 using namespace facebook::fb303;
@@ -81,6 +85,43 @@ TEST_F(TimeseriesExporterTest, getCounterName) {
       "stat_name.pct.60",
       getCounterNameChecked(
           "stat_name", 20, ExportType::PERCENT, ExportedStatT::MINUTE));
+}
+
+TEST_F(TimeseriesExporterTest, getExportFollowsTheRegisteredCallback) {
+  DynamicCounters counters;
+  constexpr auto name = "stat.sum.600";
+  EXPECT_FALSE(TimeseriesExporter::getExport(counters, name));
+  EXPECT_EQ(0, counters.getNumKeys());
+
+  auto stat =
+      std::make_shared<folly::Synchronized<ExportedStat>>(ExportedStatT{});
+  {
+    auto locked = stat->wlock();
+    locked->addValue(ExportedStat::TimePoint{std::chrono::seconds{100}}, 7);
+    locked->flush();
+  }
+  TimeseriesExporter::exportStat(stat, SUM, "stat", &counters, false);
+  const auto exported = TimeseriesExporter::getExport(counters, name);
+  if constexpr (folly::kHasRtti) {
+    ASSERT_TRUE(exported);
+    EXPECT_EQ(stat, exported->stat);
+    EXPECT_EQ(SUM, exported->type);
+    EXPECT_EQ(ExportedStatT::TEN_MINUTE, exported->level);
+    EXPECT_FALSE(exported->updateOnRead);
+  } else {
+    EXPECT_FALSE(exported);
+  }
+  CounterType value = 0;
+  ASSERT_TRUE(counters.getValue(name, &value));
+  EXPECT_EQ(7, value);
+
+  int reads = 0;
+  counters.registerCallback(name, [&] { return ++reads; });
+  TimeseriesExporter::exportStat(stat, SUM, "stat", &counters);
+  EXPECT_FALSE(TimeseriesExporter::getExport(counters, name));
+  EXPECT_EQ(0, reads);
+  ASSERT_TRUE(counters.getValue(name, &value));
+  EXPECT_EQ(1, value);
 }
 
 TEST_F(TimeseriesExporterTest, getCounterName_always_zero_terminates) {

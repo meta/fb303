@@ -126,6 +126,8 @@ class CallbackValuesMap {
     }
 
    private:
+    friend class TimeseriesExporter;
+
     const std::string name_;
     folly::Synchronized<Callback> callback_;
   };

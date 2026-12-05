@@ -329,6 +329,7 @@ cpp_library(
     modular_headers = True,
     deps = [
         "fbsource//third-party/glog:glog",
+        "fbsource//xplat/folly:portability",
         "fbsource//xplat/folly:small_vector",
         ":dynamic_counters",
         ":legacy_clock",
