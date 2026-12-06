@@ -312,20 +312,6 @@ class ThreadLocalStatsT {
    */
   folly::F14VectorSet<TLStat*> tlStats_;
 
-  /**
-   * Holds stats that failed to acquire link_->mutex during link().
-   * This typically occurs due to contention with aggregate(), which may run
-   * frequently and hold the lock for extended periods.
-   *
-   * Pending stats are drained via completePendingLink(), which is invoked
-   * whenever link_->mutex is acquired via lock() in the following paths:
-   * - aggregate()
-   * - unlink()
-   * - ~ThreadLocalStatsT() (destructor)
-   * - withContainerChecked() (e.g., exportStat())
-   */
-  folly::Synchronized<std::vector<TLStat*>> linkPending_;
-
   friend class TLStatT<LockTraits>;
   friend class detail::TLStatLink<LockTraits>;
 };
@@ -856,6 +842,7 @@ template <typename LockTraits>
 class TLStatLink {
  public:
   using Container = ThreadLocalStatsT<LockTraits>;
+  using TLStat = TLStatT<LockTraits>;
   using Lock = typename LockTraits::RegistryLock;
 
   explicit TLStatLink(Container* container)
@@ -911,6 +898,16 @@ class TLStatLink {
   // If container_ is non-null, then the pointee Container is guaranteed to be
   // alive. ThreadLocalStats's destructor zeroes this pointer.
   Container* container_ = nullptr;
+
+  // Holds stats that failed to acquire mutex_ during link(). Owned by the
+  // refcounted TLStatLink rather than Container so concurrent link() calls
+  // never dereference container_ without holding mutex_.
+  struct PendingLinks {
+    std::vector<TLStat*> stats;
+    bool containerDestroyed{false};
+  };
+  folly::Synchronized<PendingLinks> linkPending_;
+  std::atomic<bool> hasPending_{false};
 
   std::atomic<size_t> refCount_ = 1;
 

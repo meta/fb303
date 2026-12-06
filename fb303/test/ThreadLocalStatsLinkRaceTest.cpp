@@ -263,3 +263,57 @@ TEST(ThreadLocalStatsLinkRace, TryLockFailurePath) {
     }
   }
 }
+
+TEST(
+    ThreadLocalStatsLinkRace,
+    LinkDuringContainerDestructionDoesNotUseAfterFree) {
+  ServiceData data;
+  constexpr int kNumIterations = folly::kIsSanitizeThread ? 200 : 1500;
+
+  for (int iter = 0; iter < kNumIterations; ++iter) {
+    auto container =
+        std::make_unique<ThreadLocalStatsT<TLStatsThreadSafe>>(&data);
+
+    constexpr int kMovers = 8;
+    std::vector<std::unique_ptr<TLCounterT<TLStatsThreadSafe>>> movers;
+    movers.reserve(kMovers);
+    for (int i = 0; i < kMovers; ++i) {
+      movers.emplace_back(
+          std::make_unique<TLCounterT<TLStatsThreadSafe>>(
+              container.get(), fmt::format("mover_{}_{}", iter, i)));
+    }
+
+    std::atomic<bool> stop{false};
+    std::latch ready(kMovers + 2);
+
+    // Hold link_->mutex_ intermittently so movers enter the !owns_lock()
+    // linkPending_ path right before container destruction.
+    std::thread aggregator([&] {
+      ready.arrive_and_wait();
+      while (!stop.load(std::memory_order_relaxed)) {
+        container->aggregate();
+      }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(kMovers);
+    for (int i = 0; i < kMovers; ++i) {
+      threads.emplace_back([&, i] {
+        ready.arrive_and_wait();
+        for (int j = 0; j < 20; ++j) {
+          TLCounterT<TLStatsThreadSafe> moved(std::move(*movers[i]));
+          *movers[i] = std::move(moved);
+        }
+      });
+    }
+
+    ready.arrive_and_wait();
+    stop.store(true, std::memory_order_relaxed);
+    aggregator.join();
+    container.reset();
+
+    for (auto& t : threads) {
+      t.join();
+    }
+  }
+}

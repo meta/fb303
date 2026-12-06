@@ -78,21 +78,14 @@ void TLStatT<LockTraits>::link() {
   auto guard = link_->try_lock();
 
   if (!guard.owns_lock()) {
-    // Failed to acquire the lock, add to pending list
-    if (link_->container_) {
-      auto pendingList = link_->container_->linkPending_.wlock();
-      pendingList->push_back(this);
-      // Mark the container as non-empty so aggregate() will drain pending
-      // stats. We unconditionally set this to false since having a pending stat
-      // means the container is effectively non-empty. Previously, we also
-      // checked tlStats_.empty() here, but that was racy because tlStats_ could
-      // be modified by another thread in completePendingLink() without
-      // synchronization.
-      if (pendingList->size() == 1) {
-        link_->container_->tlStatsEmpty_ = false;
-      }
+    // Failed to acquire the lock, add to link_->linkPending_ (which lives on
+    // the refcounted TLStatLink so container_ is never dereferenced unlocked).
+    auto pending = link_->linkPending_.wlock();
+    if (!pending->containerDestroyed) {
+      pending->stats.push_back(this);
+      link_->hasPending_.store(true, std::memory_order_release);
+      link_.setLinked(true);
     }
-    link_.setLinked(true);
     return;
   }
 
@@ -536,9 +529,16 @@ void TLCounterT<LockTraits>::aggregate() {
 // NOT THREAD SAFE: Must be called with link_->mutex held.
 template <class LockTraits>
 void ThreadLocalStatsT<LockTraits>::completePendingLink() {
+  if (!link_->hasPending_.load(std::memory_order_acquire)) {
+    return;
+  }
   // Drain pending stats by swapping out the vector
   std::vector<TLStatT<LockTraits>*> pending;
-  linkPending_.wlock()->swap(pending);
+  {
+    auto locked = link_->linkPending_.wlock();
+    locked->stats.swap(pending);
+    link_->hasPending_.store(false, std::memory_order_release);
+  }
 
   for (auto* stat : pending) {
     bool inserted = tlStats_.insert(stat).second;
@@ -564,6 +564,12 @@ ThreadLocalStatsT<LockTraits>::~ThreadLocalStatsT() {
   // and the TLStats.
   auto guard = link_->lock();
   link_->container_ = nullptr;
+  {
+    auto pending = link_->linkPending_.wlock();
+    pending->containerDestroyed = true;
+    pending->stats.clear();
+    link_->hasPending_.store(false, std::memory_order_release);
+  }
   if (!tlStats_.empty()) {
     LOG(WARNING) << "Deleting parent container while " << tlStats_.size()
                  << " stats are registered:";
@@ -591,7 +597,8 @@ uint64_t ThreadLocalStatsT<LockTraits>::aggregate() {
   // call to aggregate(), ie, which are ordered with it under happen-before. So
   // results can differ as compared with a similar check which is done strictly
   // under the lock.
-  if (tlStatsEmpty_) [[likely]] {
+  if (tlStatsEmpty_ && !link_->hasPending_.load(std::memory_order_acquire))
+      [[likely]] {
     return 0;
   }
 
