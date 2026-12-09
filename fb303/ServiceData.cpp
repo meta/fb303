@@ -16,7 +16,10 @@
 
 #include <fb303/ServiceData.h>
 
+#include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <string_view>
 
 #include <boost/regex.hpp>
 #include <fb303/detail/RegexUtil.h>
@@ -30,6 +33,18 @@
 using folly::StringPiece;
 
 namespace facebook::fb303 {
+
+namespace {
+using namespace std::literals;
+
+constexpr std::array kServiceDataSetOptionBlacklistedFlags = {
+    "logmailer"sv,
+    "whitelist_flags"sv,
+    "flagfile"sv,
+    "fromenv"sv,
+    "tryfromenv"sv,
+};
+} // namespace
 
 /*
  * The constructor used to create additional ServiceData instances.
@@ -629,11 +644,33 @@ ServiceData::SetOptionResult ServiceData::setOptionWithResult(
 
   // Next check to see if we should update command line flags based
   // on this static option name.
+  // Reject keys or values containing embedded NUL bytes before handing C
+  // strings to gflags, so an embedded NUL cannot truncate past the blacklist
+  // (e.g. "logmailer\0...") or spoof the logged flag name/value. Normalize '-'
+  // to '_' to match gflags' flag-name lookup (e.g. "whitelist-flags").
+  auto isBlacklistedFlag = [](std::string_view flagName) {
+    std::string normalized;
+    normalized.reserve(flagName.size());
+    for (char c : flagName) {
+      normalized.push_back(c == '-' ? '_' : c);
+    }
+    auto& list = kServiceDataSetOptionBlacklistedFlags;
+    return std::find(list.begin(), list.end(), normalized) != list.end();
+  };
+
+  auto nulPos = key.find('\0');
+  std::string_view cstrKey =
+      nulPos == std::string_view::npos ? key : key.substr(0, nulPos);
 
   // By default allow modifying glog verbosity (options 'v' or 'vmodule')
   auto useOptionsAsFlags = useOptionsAsFlags_.load(std::memory_order_relaxed);
-  if (key == "logmailer" || key == "whitelist_flags") {
+  if (isBlacklistedFlag(key) || isBlacklistedFlag(cstrKey)) {
     return SetOptionResult::CmdlineBlacklisted;
+  }
+
+  if (nulPos != std::string_view::npos ||
+      value.find('\0') != std::string_view::npos) {
+    return SetOptionResult::CmdlineNoUpdate;
   }
 
   if (!(useOptionsAsFlags || key == "v" || key == "vmodule")) {
@@ -696,7 +733,8 @@ std::string ServiceData::getOption(StringPiece key) const {
   }
 
   std::string ret;
-  if (gflags::GetCommandLineOption(key.str().c_str(), &ret)) {
+  if (key.find('\0') == StringPiece::npos &&
+      gflags::GetCommandLineOption(key.str().c_str(), &ret)) {
     return ret;
   }
 

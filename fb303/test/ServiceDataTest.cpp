@@ -305,3 +305,60 @@ TEST_F(ServiceDataTest, allowedFlags) {
   EXPECT_NE(ret["whitelist_flags"], "*");
   EXPECT_EQ(ret["whitelist_flags"], oldWhitelistflags);
 }
+
+TEST_F(ServiceDataTest, EmbeddedNulAndMetaFlagsCannotBypassBlacklist) {
+  auto getFlag = [](const char* name) {
+    std::string val;
+    EXPECT_TRUE(gflags::GetCommandLineOption(name, &val)) << name;
+    return val;
+  };
+
+  data.setUseOptionsAsFlags(true);
+
+  const auto origLogmailer = getFlag("logmailer");
+
+  const std::string nulLogmailer("logmailer\0bypass", 16);
+  const std::string nulWhitelist("whitelist_flags\0bypass", 22);
+  const std::string nulFlagfile("flagfile\0bypass", 15);
+
+  EXPECT_EQ(
+      data.setOptionWithResult(nulLogmailer, "evil_mailer"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(
+      data.setOptionWithResult(nulWhitelist, "*"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(
+      data.setOptionWithResult("whitelist-flags", "*"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(
+      data.setOptionWithResult(nulFlagfile, "/nonexistent"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(getFlag("logmailer"), origLogmailer);
+
+  // Embedded-NUL keys must not fall through to gflags in getOption().
+  const std::string nulGetLogmailer("logmailer\0read", 14);
+  EXPECT_THROW(data.getOption(nulGetLogmailer), std::invalid_argument);
+
+  // Meta-flags like flagfile/fromenv/tryfromenv must be blacklisted too:
+  // gflags reads arbitrary files/env vars or calls exit(1) on missing files.
+  EXPECT_EQ(
+      data.setOptionWithResult("flagfile", "/nonexistent"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(
+      data.setOptionWithResult("fromenv", "logmailer"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(
+      data.setOptionWithResult("tryfromenv", "logmailer"),
+      ServiceData::SetOptionResult::CmdlineBlacklisted);
+  EXPECT_EQ(getFlag("logmailer"), origLogmailer);
+
+  // Embedded NULs in non-blacklisted keys or values must not reach gflags.
+  const std::string nulV("v\0extra", 7);
+  EXPECT_EQ(
+      data.setOptionWithResult(nulV, "9"),
+      ServiceData::SetOptionResult::CmdlineNoUpdate);
+  const std::string nulVal("1\0hidden", 8);
+  EXPECT_EQ(
+      data.setOptionWithResult("v", nulVal),
+      ServiceData::SetOptionResult::CmdlineNoUpdate);
+}
