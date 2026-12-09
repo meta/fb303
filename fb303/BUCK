@@ -277,6 +277,7 @@ cpp_library(
         "fbsource//xplat/folly/synchronization:atomic_util",
         "fbsource//xplat/folly/synchronization:distributed_mutex",
         "fbsource//xplat/folly/synchronization:relaxed_atomic",
+        "fbsource//xplat/folly/synchronization:seq",
         ":export_type",
         ":exported_stat_map_impl",
         ":histogram_exporter",

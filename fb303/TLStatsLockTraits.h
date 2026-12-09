@@ -28,6 +28,7 @@
 #include <folly/portability/Asm.h>
 #include <folly/synchronization/DistributedMutex.h>
 #include <folly/synchronization/RelaxedAtomic.h>
+#include <folly/synchronization/Seq.h>
 
 namespace facebook::fb303 {
 
@@ -243,27 +244,19 @@ class TLStatsThreadSafe {
    * reset() writes only the baselines, and may be called from any number of
    * threads concurrently with the adder.
    *
-   * The synchronization mechanism is a sequence counter (seqcount):
-   * https://docs.kernel.org/locking/seqlock.html
-   * addValue() is the sole writer. It brackets each update with an odd seq_
-   * and then the next even seq_. readTotals() accepts a snapshot only when
-   * the sequence is even and unchanged across all of its payload reads.
-   * Unlike a seqlock with a writer lock, the single-adder contract provides
-   * writer serialization; the reader never blocks the adder. Continuous
-   * updates or a preempted adder can delay the reader indefinitely.
+   * Synchronized by folly::seq_count: each addValue() is a writer
+   * critical section, serialized by the single-adder contract, and
+   * readTotals() retries reader critical sections until one succeeds.
    *
    * The adder owns cumulative totals. A drain cannot zero them without
    * racing the adder, so it subtracts its previous snapshot and advances
-   * its baselines instead. lastSeq_ records that snapshot's sequence; its
-   * odd bit separately serializes drains, not addValue() calls.
-   * Each call advances seq_ by two, so the even sequence delta divided by
-   * two counts calls. Surplus stores the remaining count - 1 for calls
-   * whose count argument is not one.
+   * its baselines instead. lastSeq_ records that snapshot's stamp; its low
+   * bit separately serializes drains, not addValue() calls. The stamp's
+   * count is the call count; Surplus stores the remaining count - 1 for
+   * calls whose count argument is not one.
    *
-   * This is a C++ atomic protocol, not permission to race on ordinary
-   * payload fields. The payload release stores and acquire loads are part
-   * of snapshot validation. The sequence check also provides no pointer
-   * lifetime protection; surplus_ remains allocated until destruction.
+   * The sequence provides no pointer lifetime protection; surplus_ remains
+   * allocated until destruction.
    */
   template <typename T>
   class TimeSeriesType {
@@ -277,9 +270,11 @@ class TLStatsThreadSafe {
     // carry cannot itself wrap.
     using Carry = int64_t;
 
-    // Bit 0 marks a sequence as in flight: set in seq_ while addValue() is
-    // part-way through an update, and in lastSeq_ while a drain holds the
-    // claim. Published sequences are even, so the bit is free in both.
+    using Seq = folly::seq_count<uint64_t>;
+    using Stamp = Seq::stamp_type;
+
+    // Bit 0 of lastSeq_ marks a drain holding the claim. Published sequences
+    // are even, so the bit is free.
     static constexpr uint64_t kInFlight = 1;
 
     static constexpr int kSpinsBeforeYield = 128;
@@ -296,8 +291,7 @@ class TLStatsThreadSafe {
     // The addend is already reduced mod 2^64, with its sign passed alongside,
     // so a caller can add a value that a signed T cannot hold.
     //
-    // Release: orders the odd sequence before the totals, so a reader cannot
-    // re-read an even sequence and accept a half-written one.
+    // Release: seq_count's ordering for the protected totals.
     static void addRaw(
         std::atomic<Raw>& lo,
         std::atomic<Carry>& hi,
@@ -353,10 +347,6 @@ class TLStatsThreadSafe {
     TimeSeriesType& operator=(TimeSeriesType&&) = delete;
 
     void addValue(T value, T count = 1) noexcept {
-      const uint64_t seq = seq_.load(std::memory_order_relaxed);
-      DCHECK_EQ(seq & kInFlight, 0u)
-          << "Concurrent addValue() calls are not allowed";
-
       Surplus* surplus = nullptr;
       if (count != 1) [[unlikely]] {
         surplus = surplus_.load(std::memory_order_relaxed);
@@ -365,7 +355,7 @@ class TLStatsThreadSafe {
         }
       }
 
-      seq_.store(seq + 1, std::memory_order_relaxed);
+      const Stamp seq = seq_.write_begin();
       if (surplus != nullptr) [[unlikely]] {
         // The sequence already counts this call as one, so the block carries
         // the rest. Reduced first: count - 1 is signed overflow at the
@@ -374,7 +364,7 @@ class TLStatsThreadSafe {
             surplus->lo, surplus->hi, static_cast<Raw>(count) - 1, count < 1);
       }
       add(sumLo_, sumHi_, value);
-      seq_.store(seq + 2, std::memory_order_release);
+      seq_.write_end(seq);
     }
 
     /**
@@ -382,8 +372,7 @@ class TLStatsThreadSafe {
      * drain baselines; the adder's cumulative totals are never reset.
      */
     std::pair<T, T> reset() noexcept {
-      if (seq_.load(std::memory_order_relaxed) ==
-          (lastSeq_.load(std::memory_order_relaxed) & ~kInFlight)) {
+      if (seq_.load() == lastDrained()) {
         return {};
       }
       return drain();
@@ -396,11 +385,7 @@ class TLStatsThreadSafe {
      * with a baseline a drain has since replaced.
      */
     T count() const noexcept {
-      // Mask the claim: a concurrent drain makes lastSeq_ odd, and an odd
-      // subtrahend here underflows to ~2^63 calls and reports INT64_MAX.
-      const uint64_t seq = seq_.load(std::memory_order_relaxed);
-      const uint64_t last = lastSeq_.load(std::memory_order_relaxed);
-      const uint64_t calls = (seq - (last & ~kInFlight)) / 2;
+      const uint64_t calls = seq_.load().count_since(lastDrained());
       const Surplus* block = surplus_.load(std::memory_order_acquire);
       const Snapshot total =
           block == nullptr ? Snapshot{} : loadTotal(block->lo, block->hi);
@@ -429,6 +414,13 @@ class TLStatsThreadSafe {
       return surplus;
     }
 
+    // Masks the claim: a concurrent drain makes lastSeq_ odd, and the claim
+    // is not part of the stamp.
+    Stamp lastDrained() const noexcept {
+      return Stamp::from_raw(
+          lastSeq_.load(std::memory_order_relaxed) & ~kInFlight);
+    }
+
     FOLLY_NOINLINE std::pair<T, T> drain() noexcept {
       uint64_t last = lastSeq_.load(std::memory_order_relaxed);
       for (int spins = 0;;) {
@@ -455,20 +447,19 @@ class TLStatsThreadSafe {
       const Snapshot baseSurplus = block == nullptr
           ? Snapshot{}
           : loadBase(block->baseLo, block->baseHi);
-      const uint64_t calls = (seq - last) / 2;
+      const uint64_t calls = seq.count_since(Stamp::from_raw(last));
       if (block != nullptr) {
         storeBase(block->baseLo, block->baseHi, surplus);
       }
       storeBase(baseSumLo_, baseSumHi_, sum);
       // Even, so it releases the claim; ordered after the baselines.
-      lastSeq_.store(seq, std::memory_order_release);
+      lastSeq_.store(seq.to_raw(), std::memory_order_release);
       return {
           clamp(addCalls(difference(surplus, baseSurplus), calls)),
           clamp(difference(sum, baseSum))};
     }
 
-    // Pairs with the release stores in add(); the acquire is what makes the
-    // sequence check sufficient.
+    // Acquire: pairs with the release stores in addRaw().
     static Snapshot loadTotal(
         const std::atomic<Raw>& lo,
         const std::atomic<Carry>& hi) noexcept {
@@ -548,14 +539,14 @@ class TLStatsThreadSafe {
     struct Read {
       Snapshot surplus;
       Snapshot sum;
-      uint64_t seq{};
+      Stamp seq{};
       Surplus* block{};
     };
 
     Read readTotals() const noexcept {
       for (int spins = 0;;) {
-        const uint64_t before = seq_.load(std::memory_order_acquire);
-        if (before & kInFlight) {
+        const Stamp before = seq_.read_begin();
+        if (before.busy()) {
           backOff(spins);
           continue;
         }
@@ -565,20 +556,14 @@ class TLStatsThreadSafe {
         const Snapshot count =
             block == nullptr ? Snapshot{} : loadTotal(block->lo, block->hi);
         const Snapshot sum = loadTotal(sumLo_, sumHi_);
-        // Relaxed is sufficient for confirmation: the initial acquire of
-        // an even seq_ sees the totals published by that update. If a
-        // total's acquire load sees a later update, its release store makes
-        // that update's odd seq_ happen-before this load, which cannot read
-        // the earlier even value. Keep the payload acquires before this
-        // check; acquire on this final load alone would not replace them.
-        if (seq_.load(std::memory_order_relaxed) == before) {
+        if (!seq_.read_retry(before)) {
           return Read{count, sum, before, block};
         }
       }
     }
 
     std::atomic<Raw> sumLo_{0};
-    std::atomic<uint64_t> seq_{0};
+    Seq seq_;
     std::atomic<Carry> sumHi_{0};
 
     std::atomic<uint64_t> lastSeq_{0};
