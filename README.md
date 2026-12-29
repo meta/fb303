@@ -14,6 +14,47 @@ fb303 depends on
 
 And all transitive dependencies of the above.
 
+## Building and testing
+
+[getdeps.py](build/fbcode_builder/getdeps.py) builds fb303 together with its
+dependencies, at the revisions Meta's other open-source projects use. From the
+root of a clone:
+
+```sh
+python3 build/fbcode_builder/getdeps.py build --src-dir=. fb303
+```
+
+`--src-dir=.` builds the clone; without it, getdeps fetches fb303 from GitHub.
+`--allow-system-packages` uses installed system packages for the dependencies
+that have them, and `getdeps.py install-system-deps --recursive fb303`
+installs those packages.
+
+getdeps also builds the tests, unless given `--no-tests`, and runs them with:
+
+```sh
+python3 build/fbcode_builder/getdeps.py test --src-dir=. fb303
+```
+
+`--filter` runs only the tests whose names match a regular expression, for
+example `--filter TimeseriesTest`. Each test executable is one CTest test.
+Not every test in `fb303/test` is part of the CMake build: `ctest -N` lists
+those that are, in the directory that
+`getdeps.py show-build-dir --src-dir=. fb303` prints.
+
+A plain CMake build needs fb303's dependencies installed where CMake finds
+them, for example through `CMAKE_PREFIX_PATH`. It builds the tests only with
+`-DBUILD_TESTS=ON`, which also needs GoogleTest:
+
+```sh
+cmake -B _build -DBUILD_TESTS=ON
+cmake --build _build
+(cd _build && ctest --output-on-failure)
+```
+
+When another project builds fb303 with `add_subdirectory()` or
+`FetchContent`, fb303 leaves its tests out, since that project's
+`BUILD_TESTS` is for its own tests.
+
 ## Using fb303 for your service
 
 You can have your own thrift service interface extend `fb303_core.BaseService` to
