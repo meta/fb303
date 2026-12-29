@@ -32,6 +32,12 @@ option(FB303_THRIFT_PYTHON
   "Generate and install thrift-python modules for fb303_core.thrift"
   OFF
 )
+# A parent project's BUILD_TESTS is for its own tests. Set before option(),
+# which then adds no BUILD_TESTS to the parent's cache.
+if (NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  set(BUILD_TESTS OFF)
+endif()
+option(BUILD_TESTS "Build fb303's tests and register them with CTest" OFF)
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 20)
@@ -156,3 +162,14 @@ install(
   NAMESPACE fb303::
   DESTINATION ${CMAKE_INSTALL_DIR}
 )
+
+if (BUILD_TESTS)
+  enable_testing()
+  find_package(GTest CONFIG REQUIRED)
+  # One executable, and one CTest test, per source file in fb303/test.
+  foreach(test_name LegacyClockTest TimeseriesTest TimeseriesHistogramTest)
+    add_executable(${test_name} fb303/test/${test_name}.cpp)
+    target_link_libraries(${test_name} fb303 GTest::gtest_main)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+  endforeach()
+endif()
